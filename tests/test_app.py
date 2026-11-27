@@ -12,6 +12,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 TMP = tempfile.mkdtemp(prefix="rss-tg-bot-test-")
@@ -145,7 +146,7 @@ def call(handler, user_id=10, args=None, chat_type="private", chat_id=None, chat
         effective_chat=chat,
         effective_message=message,
     )
-    context = SimpleNamespace(args=list(args or []), bot=BOT)
+    context = SimpleNamespace(args=list(args or []), bot=BOT, user_data={})
     run(handler(update, context))
     return "\n".join(message.replies)
 
@@ -275,13 +276,6 @@ class HelperTests(unittest.TestCase):
             for match in re.finditer(r"(?<![\w/.])/([a-z]+)[ \t]+([A-Za-z0-9@\-][^\s]*)", outside_code):
                 self.fail(f"clickable command with argument: {match.group(0)!r} in {page[:40]!r}")
 
-    def test_command_menu_is_valid_for_telegram(self):
-        for name, description in app.USER_COMMANDS + app.ADMIN_COMMANDS + app.GROUP_COMMANDS:
-            self.assertRegex(name, r"^[a-z0-9_]{1,32}$")
-            self.assertTrue(1 <= len(description) <= 256)
-            self.assertIn(name, app.COMMAND_HANDLERS)
-        self.assertLessEqual(len(app.USER_COMMANDS + app.ADMIN_COMMANDS), 100)
-
     def test_every_command_mentioned_in_help_exists(self):
         help_text = app.html_to_plain(app.HELP_HOME + "".join(text for _, text in app.HELP_TOPICS.values()))
         for command in set(re.findall(r"(?<![\w/.])/([a-z]+)", help_text)):
@@ -297,8 +291,9 @@ class HelperTests(unittest.TestCase):
         run(app.register_commands(SimpleNamespace(bot=MenuBot())))
         scopes = [scope for scope, _ in calls]
         self.assertEqual(scopes, ["BotCommandScopeAllPrivateChats", "BotCommandScopeAllGroupChats", "BotCommandScopeChat"])
-        self.assertIn("feedstatus", calls[2][1])
-        self.assertNotIn("feedstatus", calls[0][1])
+        self.assertEqual([commands for _, commands in calls], [["menu"], ["menu"], ["menu"]])
+        self.assertIs(app.COMMAND_HANDLERS["start"], app.start)
+        self.assertIs(app.COMMAND_HANDLERS["feedstatus"], app.feedstatus)
 
     def test_application_builds(self):
         original = app.TOKEN
@@ -777,8 +772,14 @@ class MenuTests(unittest.TestCase):
         async def answer():
             pass
 
-        query = SimpleNamespace(data=data, answer=answer, edit_message_text=self.panel.reply_text)
-        run(app.menu_button(self.update(self.panel, callback_query=query), self.context))
+        async def reject_group_edit(*args, **kwargs):
+            self.fail("Group menu actions must reply without replacing the shared menu")
+
+        group = data.startswith("group-menu:")
+        edit = reject_group_edit if group else self.panel.reply_text
+        query = SimpleNamespace(data=data, answer=answer, edit_message_text=edit, from_user=self.user)
+        handler = app.group_menu_button if group else app.menu_button
+        run(handler(self.update(self.panel, callback_query=query), self.context))
         return self.panel.replies[-1]
 
     def button(self, label):
@@ -843,6 +844,17 @@ class MenuTests(unittest.TestCase):
         self.tap("保存")
         self.assertEqual(app.chosen_sections(10, self.feed_id), set())
 
+    def test_preview_sections_before_subscribing(self):
+        app.store.execute("INSERT INTO sections(feed_id,name) VALUES(?, 'tech')", (self.feed_id,))
+        app.store.commit()
+        self.open_menu()
+        self.tap("订阅与版块")
+        self.tap("NodeSeek")
+        self.assertIn("技术（tech）", self.tap("查看版块"))
+        self.assertFalse(app.is_subscribed(10, self.feed_id))
+        self.tap("‹ 返回")
+        self.assertIn("已订阅", self.tap("关键词订阅"))
+
     def test_prompt_only_accepts_reply_to_the_current_question(self):
         self.open_menu()
         self.tap("关键词")
@@ -898,6 +910,73 @@ class MenuTests(unittest.TestCase):
         BOT.members[("-1009", BOT.id)].can_post_messages = True
         self.assertIn("已添加推送目标", self.press(bind))
         self.assertIn("News", call(app.targets))
+        self.tap("‹ 返回")
+        self.assertIn("<code>-1009</code>", self.tap("News"))
+
+    def test_history_count_and_user_info_are_reachable_from_menu(self):
+        call(app.start)
+        call(app.subscribe, args=[str(self.feed_id)])
+        call(app.all_posts, args=[str(self.feed_id), "on"])
+        poll(self.feed_id, [entry("baseline", "Baseline")])
+        poll(self.feed_id, [entry("1", "First post"), entry("2", "Second post"), entry("3", "Third post")])
+        self.open_menu()
+        self.assertIn("最近 3 条", self.tap("推送历史"))
+        self.assertIn("最近 3 条", self.tap("最近 50 条"))
+        prompt = self.prompt("自选条数")
+        self.assertIn("请输入 1 到 50", self.reply("51", prompt))
+        prompt = self.prompt("自选条数")
+        history = self.reply("2", prompt)
+        self.assertIn("最近 2 条", history)
+        self.assertIn("Third post", history)
+        self.assertNotIn("First post", history)
+        self.open_menu()
+        self.assertIn("<code>10</code>", self.tap("我的信息"))
+        self.tap("‹ 主菜单")
+        self.assertIn("使用说明", self.tap("使用说明"))
+        self.assertIn("RSS 推送设置", self.tap("‹ 主菜单"))
+        self.tap("推送状态")
+        self.assertIn("推送已暂停", self.tap("暂停推送"))
+        self.assertIn("▶️ 推送中", self.tap("恢复推送"))
+
+    def test_group_menu_binds_only_for_group_admins(self):
+        self.chat = SimpleNamespace(id=-200, type="supergroup", title="测试群")
+        self.open_menu()
+        bind = self.button("绑定本群")
+        self.assertIn("<code>-200</code>", self.tap("群组信息"))
+        self.assertIn("只有群管理员", self.press(bind))
+        self.assertIsNone(app.store.execute("SELECT 1 FROM targets").fetchone())
+        BOT.members[("-200", 10)] = SimpleNamespace(status="administrator")
+        BOT.members[("-200", BOT.id)] = SimpleNamespace(status="member")
+        self.assertIn("已添加推送目标", self.press(bind))
+        row = app.store.execute("SELECT user_id, chat_id FROM targets").fetchone()
+        self.assertEqual(tuple(row), (10, "-200"))
+
+    def test_admin_menu_deletes_selected_source_only_after_confirmation(self):
+        call(app.start)
+        call(app.subscribe, args=[str(self.feed_id)])
+        call(app.all_posts, args=[str(self.feed_id), "on"])
+        poll(self.feed_id, [entry("baseline", "Baseline")])
+        poll(self.feed_id, [entry("1", "Delivered post")])
+        other_id = add_feed("Other")
+        self.user.id = self.chat.id = 1
+        self.open_menu()
+        self.tap("管理员工具")
+        self.assertIn("所有用户", self.tap("删除 · NodeSeek"))
+        confirm = self.button("确认删除源")
+        self.tap("取消")
+        self.assertIn("确认已失效", self.press(confirm))
+        self.assertIsNotNone(feed_row(self.feed_id))
+        self.tap("‹ 返回")
+        self.tap("删除 · NodeSeek")
+        self.user.id = self.chat.id = 10
+        self.assertIn("只有管理员", self.press(confirm))
+        self.assertIsNotNone(feed_row(self.feed_id))
+        self.user.id = self.chat.id = 1
+        self.assertIn("已删除", self.press(confirm))
+        self.assertIsNone(feed_row(self.feed_id))
+        self.assertIsNotNone(feed_row(other_id))
+        self.assertFalse(app.is_subscribed(10, self.feed_id))
+        self.assertIn("Delivered post", call(app.history))
 
 
 class RenumberTests(unittest.TestCase):
@@ -1008,6 +1087,9 @@ class RenumberTests(unittest.TestCase):
         call(app.delkw, user_id=10, args=["1"])
         self.assertIn("只有管理员", call(app.renumber, user_id=10))
         self.assertIsNone(self.press("renumber:yes", user_id=10))  # non-admin button press is ignored
+        self.assertEqual(self.ids("rules"), [2])
+        with patch.object(app, "ALLOWED_USER_IDS", {10}):
+            self.assertIsNone(self.press("renumber:yes"))
         self.assertEqual(self.ids("rules"), [2])
         self.assertIn("已取消", self.press("renumber:no"))
         self.assertEqual(self.ids("rules"), [2])
@@ -1123,6 +1205,20 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(feed_row(broken)["initialized"], 0)
         run(app.poll_once(APP))  # 304 path
         self.assertIsNone(feed_row(feed_id)["last_error"])
+
+    def test_result_from_deleted_source_is_discarded(self):
+        feed_id = add_feed()
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_message=FakeMessage())
+
+        async def finish_fetch_after_deletion(*args):
+            await app.delfeed(update, SimpleNamespace(args=[str(feed_id)]))
+            return Parsed(parsed([entry("racing", "Fetched before deletion", tags=["tech"])]))
+
+        with patch.object(app.asyncio, "to_thread", side_effect=finish_fetch_after_deletion):
+            run(app.poll_once(APP))
+        self.assertIsNone(feed_row(feed_id))
+        for table in ("items", "sections"):
+            self.assertIsNone(app.store.execute(f"SELECT 1 FROM {table} WHERE feed_id=?", (feed_id,)).fetchone())
 
     def test_timeout_is_enforced(self):
         socket_timeout = __import__("socket").getdefaulttimeout()
