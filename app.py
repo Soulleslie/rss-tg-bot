@@ -11,6 +11,7 @@ import socket
 import sqlite3
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlparse
@@ -28,6 +29,7 @@ from telegram import (  # noqa: E402
     BotCommandScopeAllGroupChats,
     BotCommandScopeAllPrivateChats,
     BotCommandScopeChat,
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     LinkPreviewOptions,
@@ -312,15 +314,12 @@ COPY_TIP = "💡 等宽字体的命令（如 <code>/subscribe 1</code>）点一�
 
 HELP_HOME = f"""📖 <b>使用说明</b>
 
-<b>第一次使用，按顺序操作：</b>
-1. 发送 /feeds，查看有哪些 RSS 源。每行开头的数字是“源ID”
-2. 订阅：{c("/subscribe 1")}（1 换成你要的源ID）
-3. 选择推送方式（二选一）：
-   · 这个源的新文章全部推送（不看关键词）：{c("/all 1 on")}
-   · 只推送包含关键词的文章：{c("/keywords OpenAI,Claude")}
-4. 发送 /status，确认最后一行是“✅ 设置完整”
+<b>第一次使用：</b>在私聊中发送 /start，点「订阅与版块」，选一个源和推送方式。
+· 全量推送：这个源的新文章全部推送（不看关键词）
+· 关键词推送：添加关键词后，只推送标题命中的文章
 
-⚠️ 刚订阅的源默认是“关键词推送”：如果没有添加关键词，也没有开启全量推送，就收不到任何消息。
+发送 /menu 可以管理订阅、关键词、屏蔽词和推送目标，也可以检查推送状态。
+使用 {c("/subscribe 1")} 订阅时，默认是“关键词推送”。
 
 {COPY_TIP}
 
@@ -418,9 +417,8 @@ HELP_TOPICS: dict[str, tuple[str, str]] = {
 
 <b>频道</b>
 1. 把机器人设为频道管理员，并允许它发布消息
-2. 从频道转发任意一条消息给机器人，它会回复这个频道的 chat_id
-3. 在私聊里发送 <code>/addtarget -1001234567890</code>（换成上一步得到的 chat_id）
-   公开频道也可以用用户名：<code>/addtarget @频道用户名</code>
+2. 从频道转发一条消息给机器人，点「绑定这个频道」
+也可以通过 <code>/addtarget -1001234567890</code> 或 <code>/addtarget @频道用户名</code> 绑定。
 你本人也必须是这个频道的管理员。
 
 /targets — 查看推送目标和编号（目标ID）
@@ -504,6 +502,7 @@ def help_page(key: str) -> tuple[str, InlineKeyboardMarkup]:
 
 USER_COMMANDS = [
     ("start", "开始使用，并把私聊设为推送目标"),
+    ("menu", "打开推送设置菜单"),
     ("help", "使用说明"),
     ("status", "查看我的设置，并提示收不到推送的原因"),
     ("feeds", "查看可订阅的 RSS 源"),
@@ -576,6 +575,22 @@ NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 async def respond(update: Update, message: str, reply_markup=None) -> None:
     chunks = split_message(message)
+    query = getattr(update, "callback_query", None)
+    if query and (query.data or "").startswith("menu:"):
+        if reply_markup is None:
+            destination = query.data.split(":", 2)[1]
+            reply_markup = menu_markup(back=f"{destination}:0" if destination in MENU_ITEMS else "home")
+        if len(chunks) == 1:
+            try:
+                await query.edit_message_text(
+                    chunks[0], parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW, reply_markup=reply_markup
+                )
+                return
+            except BadRequest as error:
+                if "not modified" in str(error).lower():
+                    return
+                # Some messages cannot be edited. Reply to them instead.
+                log.info("Could not edit menu message: %s", error)
     for index, chunk in enumerate(chunks):
         markup = reply_markup if index == len(chunks) - 1 else None
         try:
@@ -605,6 +620,29 @@ def get_feed(feed_id: int):
 
 def is_subscribed(user_id: int, feed_id: int) -> bool:
     return bool(store.execute("SELECT 1 FROM subscriptions WHERE user_id=? AND feed_id=?", (user_id, feed_id)).fetchone())
+
+
+def write_push_mode(user_id: int, feed_id: int, full_push: bool) -> None:
+    store.execute(
+        "INSERT INTO full_pushes(user_id,feed_id,active,updated_at) VALUES(?,?,?,?) "
+        "ON CONFLICT(user_id,feed_id) DO UPDATE SET active=excluded.active,updated_at=excluded.updated_at",
+        (user_id, feed_id, int(full_push), now()),
+    )
+
+
+def add_subscription(user_id: int, feed_id: int, *, full_push: bool = False) -> None:
+    with store.connection:
+        store.execute(
+            "INSERT INTO subscriptions(user_id, feed_id, created_at) VALUES(?, ?, ?)", (user_id, feed_id, now())
+        )
+        if full_push:
+            write_push_mode(user_id, feed_id, True)
+
+
+def remove_subscription(user_id: int, feed_id: int) -> None:
+    with store.connection:
+        for table in ("subscriptions", "full_pushes", "selected_sections"):
+            store.execute(f"DELETE FROM {table} WHERE user_id=? AND feed_id=?", (user_id, feed_id))
 
 
 def active_rule_count(user_id: int) -> int:
@@ -654,6 +692,14 @@ def feed_label(feed_id: int, title: str | None) -> str:
     return f"{feed_id} 号源「{e(title)}」" if title else f"{feed_id} 号源"
 
 
+def available_feeds(user_id: int):
+    return store.execute(
+        "SELECT f.id, f.title, f.enabled, s.user_id IS NOT NULL subscribed FROM feeds f "
+        "LEFT JOIN subscriptions s ON s.feed_id=f.id AND s.user_id=? ORDER BY f.id",
+        (user_id,),
+    ).fetchall()
+
+
 # ---------------------------------------------------------------------------
 # Commands: basics
 # ---------------------------------------------------------------------------
@@ -671,24 +717,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "exists": "✅ 当前私聊已经是推送目标。",
         "full": f"⚠️ 推送目标已达上限（{MAX_TARGETS} 个），当前私聊没有添加。发送 /targets 查看。",
     }[status]
-    await respond(
-        update,
-        f"""👋 <b>欢迎使用 RSS 提醒机器人</b>
-{target_line}
-
-<b>按顺序操作即可开始：</b>
-1. 发送 /feeds，查看有哪些 RSS 源，记下每行开头的数字（源ID）
-2. 订阅：{c("/subscribe 1")}（1 换成你要的源ID）
-3. 选择推送方式（二选一）：
-   · 这个源的新文章全部推送（不看关键词）：{c("/all 1 on")}
-   · 只推送包含关键词的文章：{c("/keywords OpenAI,Claude")}
-4. 发送 /status 检查设置
-
-⚠️ 刚订阅的源默认是“关键词推送”：如果没有添加关键词，也没有开启全量推送，就收不到任何消息。
-
-{COPY_TIP}
-发送 /help 查看详细说明。""",
-    )
+    await menu_home(update, target_line)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -732,12 +761,7 @@ async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def feeds(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await guard(update):
         return
-    user_id = update.effective_user.id
-    rows = store.execute(
-        "SELECT f.id, f.title, f.enabled, s.user_id IS NOT NULL subscribed FROM feeds f "
-        "LEFT JOIN subscriptions s ON s.feed_id=f.id AND s.user_id=? ORDER BY f.id",
-        (user_id,),
-    ).fetchall()
+    rows = available_feeds(update.effective_user.id)
     if not rows:
         await respond(update, "目前还没有 RSS 源，请联系管理员添加。")
         return
@@ -771,40 +795,44 @@ def fetch_feed(url: str, etag: str | None = None, modified: str | None = None):
     return parsed
 
 
-async def addfeed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def addfeed(update: Update, context: ContextTypes.DEFAULT_TYPE, *, reply_markup=None) -> None:
     if not await guard(update):
         return
     if not is_admin(update.effective_user.id):
-        await respond(update, "只有管理员可以添加 RSS 源。")
+        await respond(update, "只有管理员可以添加 RSS 源。", reply_markup=reply_markup)
         return
     url = command_text(context)
     if not url.startswith(("https://", "http://")):
-        await respond(update, f"请在命令后面写上 RSS 地址，例如：\n{c('/addfeed https://example.com/feed.xml')}")
+        await respond(
+            update, f"请写上完整的 RSS 地址，例如：\n{c('/addfeed https://example.com/feed.xml')}",
+            reply_markup=reply_markup,
+        )
         return
     if store.execute("SELECT 1 FROM feeds WHERE url=?", (url,)).fetchone():
-        await respond(update, "这个 RSS 源已经添加过了，发送 /feeds 查看。")
+        await respond(update, "这个 RSS 源已经添加过了，发送 /feeds 查看。", reply_markup=reply_markup)
         return
     try:
         parsed = await asyncio.to_thread(fetch_feed, url)
     except Exception as error:
-        await respond(update, f"无法读取这个 RSS：{e(str(error)[:300])}")
+        await respond(update, f"无法读取这个 RSS：{e(str(error)[:300])}", reply_markup=reply_markup)
         return
     if not parsed.entries:
-        await respond(update, "能打开这个地址，但没有读到任何文章。请确认它是 RSS 或 Atom 地址。")
+        await respond(update, "能打开这个地址，但没有读到任何文章。请确认它是 RSS 或 Atom 地址。", reply_markup=reply_markup)
         return
     title = clean_text(parsed.feed.get("title", "")) or urlparse(url).netloc
     try:
         cursor = store.execute("INSERT INTO feeds(title, url) VALUES(?, ?)", (title, url))
         store.commit()
     except sqlite3.IntegrityError:
-        await respond(update, "这个 RSS 源已经添加过了，发送 /feeds 查看。")
+        await respond(update, "这个 RSS 源已经添加过了，发送 /feeds 查看。", reply_markup=reply_markup)
         return
     feed_id = cursor.lastrowid
     await respond(
         update,
         f"✅ 已添加 {feed_label(feed_id, title)}\n"
-        f"用户发送 {c(f'/subscribe {feed_id}')} 即可订阅。\n"
+        f"用户可从「订阅与版块」选择这个源，也可以发送 {c(f'/subscribe {feed_id}')}。\n"
         "第一次检查只记录现有文章，不会推送旧文章。",
+        reply_markup=reply_markup,
     )
 
 
@@ -851,8 +879,7 @@ async def subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if is_subscribed(user_id, feed_id):
         await respond(update, f"你已经订阅了{label}。发送 /mysources 查看推送方式。")
         return
-    store.execute("INSERT INTO subscriptions(user_id, feed_id, created_at) VALUES(?, ?, ?)", (user_id, feed_id, now()))
-    store.commit()
+    add_subscription(user_id, feed_id)
     keyword_count = active_rule_count(user_id)
     if keyword_count:
         keyword_line = f"你已有 {keyword_count} 个启用的关键词，会马上对这个源生效。"
@@ -884,9 +911,7 @@ async def unsubscribe(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await respond(update, f"你没有订阅 {feed_id} 号源。发送 /mysources 查看你的订阅。")
         return
     feed = get_feed(feed_id)
-    for table in ("subscriptions", "full_pushes", "selected_sections"):
-        store.execute(f"DELETE FROM {table} WHERE user_id=? AND feed_id=?", (user_id, feed_id))
-    store.commit()
+    remove_subscription(user_id, feed_id)
     await respond(update, f"已取消订阅{feed_label(feed_id, feed['title'] if feed else None)}，它的推送方式和版块设置也已清除。")
 
 
@@ -940,13 +965,9 @@ async def all_posts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_subscribed(user_id, feed_id):
         await respond(update, f"你没有订阅 {feed_id} 号源。发送 /mysources 查看你订阅的源。")
         return
-    active = int(option == "on")
-    store.execute(
-        "INSERT INTO full_pushes(user_id,feed_id,active,updated_at) VALUES(?,?,?,?) "
-        "ON CONFLICT(user_id,feed_id) DO UPDATE SET active=excluded.active,updated_at=excluded.updated_at",
-        (user_id, feed_id, active, now()),
-    )
-    store.commit()
+    active = option == "on"
+    with store.connection:
+        write_push_mode(user_id, feed_id, active)
     label = feed_label(feed_id, get_feed(feed_id)["title"])
     if active:
         await respond(
@@ -975,7 +996,7 @@ def short_word_warning(words: list[str]) -> str:
     )
 
 
-async def keywords(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def keywords(update: Update, context: ContextTypes.DEFAULT_TYPE, *, reply_markup=None) -> None:
     if not await guard(update):
         return
     user_id = update.effective_user.id
@@ -997,7 +1018,7 @@ async def keywords(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             added.append(f"{cursor.lastrowid}. {e(value)}")
         store.commit()
         if not values:
-            await respond(update, f"没有识别到关键词。写法：{c('/keywords OpenAI,Claude')}")
+            await respond(update, f"没有识别到关键词。写法：{c('/keywords OpenAI,Claude')}", reply_markup=reply_markup)
             return
         parts = []
         if added:
@@ -1011,7 +1032,7 @@ async def keywords(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         if added and not store.execute("SELECT 1 FROM subscriptions WHERE user_id=?", (user_id,)).fetchone():
             message += f"\n\n提示：你还没有订阅任何源。先发送 /feeds 查看，再用 {c('/subscribe 1')} 订阅。"
-        await respond(update, message)
+        await respond(update, message, reply_markup=reply_markup)
         return
     rows = store.execute("SELECT id, kind, value, active FROM rules WHERE user_id=? ORDER BY id", (user_id,)).fetchall()
     if not rows:
@@ -1019,6 +1040,7 @@ async def keywords(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             update,
             f"你还没有关键词。\n\n添加普通关键词（包含任意一个就推送）：{c('/keywords OpenAI,Claude')}\n"
             f"添加组合关键词（全部包含才推送）：{c('/combo dmit,corona')}",
+            reply_markup=reply_markup,
         )
         return
     body = "\n".join(
@@ -1032,10 +1054,11 @@ async def keywords(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"<b>我的关键词</b>（每行开头的数字是关键词ID）\n对你所有“关键词推送”的源生效。\n\n{body}\n\n"
         f"暂停：{c(f'/kwoff {first}')}　启用：{c(f'/kwon {first}')}　删除：{c(f'/delkw {first}')}\n"
         "（把数字换成要操作的关键词ID）" + full_push_note(user_id),
+        reply_markup=reply_markup,
     )
 
 
-async def combo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def combo(update: Update, context: ContextTypes.DEFAULT_TYPE, *, reply_markup=None) -> None:
     if not await guard(update):
         return
     user_id = update.effective_user.id
@@ -1045,12 +1068,13 @@ async def combo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             update,
             f"组合关键词至少要两个不同的词，用逗号隔开，例如：\n{c('/combo dmit,corona')}\n"
             "表示文章必须同时包含 dmit 和 corona 才推送。",
+            reply_markup=reply_markup,
         )
         return
     wanted = {value.casefold() for value in values}
     for row in store.execute("SELECT id, value FROM rules WHERE user_id=? AND kind='combo'", (user_id,)):
         if {value.casefold() for value in comma_values(row["value"])} == wanted:
-            await respond(update, f"这个组合关键词已经有了：{row['id']}. {e(display_rule('combo', row['value']))}")
+            await respond(update, f"这个组合关键词已经有了：{row['id']}. {e(display_rule('combo', row['value']))}", reply_markup=reply_markup)
             return
     cursor = store.execute(
         "INSERT INTO rules(user_id, kind, value, created_at) VALUES(?, 'combo', ?, ?)", (user_id, ",".join(values), now())
@@ -1060,6 +1084,7 @@ async def combo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         update,
         f"✅ 已添加组合关键词 {cursor.lastrowid}：{e(' + '.join(values))}\n文章必须同时包含这些词才会推送。"
         + full_push_note(user_id),
+        reply_markup=reply_markup,
     )
 
 
@@ -1109,7 +1134,7 @@ async def delkw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await respond(update, f"已删除 {rule_id} 号关键词：{e(display_rule(rule['kind'], rule['value']))}")
 
 
-async def block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def block(update: Update, context: ContextTypes.DEFAULT_TYPE, *, reply_markup=None) -> None:
     if not await guard(update):
         return
     user_id = update.effective_user.id
@@ -1119,6 +1144,7 @@ async def block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             update,
             f"请在命令后面写上屏蔽词，多个词用逗号隔开，例如：\n{c('/block 求购,已出')}\n"
             "文章的标题或摘要包含其中任意一个词就不会推送。",
+            reply_markup=reply_markup,
         )
         return
     existing = {
@@ -1137,7 +1163,7 @@ async def block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         parts.append("🚫 已添加屏蔽词（对所有源生效，全量推送也会被拦截）：\n" + "\n".join(added))
     if skipped:
         parts.append("这些屏蔽词之前已经有了，没有重复添加：\n" + "\n".join(skipped))
-    await respond(update, "\n\n".join(parts))
+    await respond(update, "\n\n".join(parts), reply_markup=reply_markup)
 
 
 async def blocks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1175,6 +1201,28 @@ async def delblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # Commands: sections
 # ---------------------------------------------------------------------------
 
+def available_sections(feed_id: int) -> dict[int, str]:
+    return {
+        row["id"]: row["name"] for row in store.execute("SELECT id, name FROM sections WHERE feed_id=? ORDER BY id", (feed_id,))
+    }
+
+
+def chosen_sections(user_id: int, feed_id: int) -> set[int]:
+    return {
+        row["section_id"]
+        for row in store.execute("SELECT section_id FROM selected_sections WHERE user_id=? AND feed_id=?", (user_id, feed_id))
+    }
+
+
+def save_sections(user_id: int, feed_id: int, selected) -> None:
+    with store.connection:
+        store.execute("DELETE FROM selected_sections WHERE user_id=? AND feed_id=?", (user_id, feed_id))
+        store.connection.executemany(
+            "INSERT INTO selected_sections(user_id, feed_id, section_id) VALUES(?, ?, ?)",
+            [(user_id, feed_id, section_id) for section_id in selected],
+        )
+
+
 async def sections(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await guard(update):
         return
@@ -1192,9 +1240,7 @@ async def sections(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await respond(update, f"没有 {feed_id} 号源。发送 /mysources 查看你订阅的源。")
         return
     label = feed_label(feed_id, feed["title"])
-    available = {
-        row["id"]: row["name"] for row in store.execute("SELECT id, name FROM sections WHERE feed_id=? ORDER BY id", (feed_id,))
-    }
+    available = available_sections(feed_id)
     if len(context.args) > 1:
         if not is_subscribed(user_id, feed_id):
             await respond(update, f"请先订阅这个源：{c(f'/subscribe {feed_id}')}")
@@ -1215,12 +1261,7 @@ async def sections(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 f"先发送 {c(f'/sections {feed_id}')} 查看这个源的版块ID。",
             )
             return
-        store.execute("DELETE FROM selected_sections WHERE user_id=? AND feed_id=?", (user_id, feed_id))
-        for section_id in valid:
-            store.execute(
-                "INSERT INTO selected_sections(user_id, feed_id, section_id) VALUES(?, ?, ?)", (user_id, feed_id, section_id)
-            )
-        store.commit()
+        save_sections(user_id, feed_id, valid)
         names = "、".join(display_section_name(available[section_id]) for section_id in valid)
         message = (
             f"✅ {label}现在只推送这些版块：{e(names)}\n"
@@ -1230,10 +1271,7 @@ async def sections(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             message += f"\n这些不是有效的版块ID，已忽略：{e('、'.join(invalid))}"
         await respond(update, message)
         return
-    chosen = {
-        row["section_id"]
-        for row in store.execute("SELECT section_id FROM selected_sections WHERE user_id=? AND feed_id=?", (user_id, feed_id))
-    }
+    chosen = chosen_sections(user_id, feed_id)
     if not available:
         await respond(
             update,
@@ -1309,7 +1347,7 @@ async def bot_can_post(context: ContextTypes.DEFAULT_TYPE, chat) -> bool:
     return True
 
 
-async def addtarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def addtarget(update: Update, context: ContextTypes.DEFAULT_TYPE, *, reply_markup=None) -> None:
     if not await guard(update):
         return
     chat = update.effective_chat
@@ -1338,6 +1376,7 @@ async def addtarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"{message}\n\n<b>绑定群组</b>：把机器人拉进群，由群管理员在群里发送 /addtarget\n"
             f"<b>绑定频道</b>：在私聊发送 {c('/addtarget -1001234567890')}（换成频道的 chat_id）\n"
             "频道的 chat_id：从频道转发任意一条消息给我就能看到。详细步骤见 /help 里的“推送到群/频道”。",
+            reply_markup=reply_markup,
         )
         return
     raw = args[0]
@@ -1348,19 +1387,26 @@ async def addtarget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             update,
             f"找不到 {e(raw)}。请检查：\n1. chat_id 或 @用户名 是否写对（频道的 chat_id 一般以 -100 开头）\n"
             "2. 机器人是否已经在这个群或频道里（频道要设为管理员）\n\n频道的 chat_id：从频道转发任意一条消息给我就能看到。",
+            reply_markup=reply_markup,
         )
         return
     if target_chat.type not in {"group", "supergroup", "channel"}:
-        await respond(update, "这里只能绑定群组或频道。私聊发送 /start 就会自动设为推送目标。")
+        await respond(update, "这里只能绑定群组或频道。私聊发送 /start 就会自动设为推送目标。", reply_markup=reply_markup)
         return
     if not await is_chat_admin(context, target_chat.id, user_id):
-        await respond(update, "无法确认你是这个群或频道的管理员。只有管理员才能绑定；绑定频道时，机器人也必须是频道管理员。")
+        await respond(
+            update, "无法确认你是这个群或频道的管理员。只有管理员才能绑定；绑定频道时，机器人也必须是频道管理员。",
+            reply_markup=reply_markup,
+        )
         return
     if not await bot_can_post(context, target_chat):
-        await respond(update, "机器人在这个群或频道里没有发消息的权限。频道需要把机器人设为管理员，并允许它发布消息。")
+        await respond(
+            update, "机器人在这个群或频道里没有发消息的权限。频道需要把机器人设为管理员，并允许它发布消息。",
+            reply_markup=reply_markup,
+        )
         return
     _, message = add_target(user_id, target_chat.id, target_chat.title or target_chat.username or str(target_chat.id))
-    await respond(update, message)
+    await respond(update, message, reply_markup=reply_markup)
 
 
 async def targets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1403,7 +1449,9 @@ async def forwarded_message(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await respond(
             update,
             f"频道「{e(chat.title)}」的 chat_id 是 {c(chat.id)}\n\n"
-            f"先确认机器人已经是这个频道的管理员（允许发布消息），然后发送：\n{c(f'/addtarget {chat.id}')}",
+            "把机器人设为频道管理员，并允许它发布消息。然后点「绑定这个频道」，"
+            f"也可以发送 {c(f'/addtarget {chat.id}')}。",
+            reply_markup=menu_markup([[menu_key("绑定这个频道", f"bind:{chat.id}")]], "targets:0"),
         )
         return
     await respond(update, "这条消息不是从频道转发来的，看不到频道的 chat_id。\n绑定群组的话，请群管理员直接在群里发送 /addtarget。")
@@ -1413,17 +1461,20 @@ async def forwarded_message(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 # Commands: status
 # ---------------------------------------------------------------------------
 
+def set_push_paused(user_id: int, paused: bool) -> None:
+    store.execute("UPDATE users SET paused=? WHERE user_id=?", (int(paused), user_id))
+    store.commit()
+
+
 async def pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await guard(update):
-        store.execute("UPDATE users SET paused=1 WHERE user_id=?", (update.effective_user.id,))
-        store.commit()
+        set_push_paused(update.effective_user.id, True)
         await respond(update, "⏸ 已暂停你的所有推送，设置都会保留。恢复请发送 /resume")
 
 
 async def resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await guard(update):
-        store.execute("UPDATE users SET paused=0 WHERE user_id=?", (update.effective_user.id,))
-        store.commit()
+        set_push_paused(update.effective_user.id, False)
         await respond(update, "▶️ 已恢复推送。暂停期间出现的文章不会补发。")
 
 
@@ -1500,7 +1551,16 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lines += ["", "<b>⚠️ 需要处理：</b>"] + [f"{index}. {text}" for index, text in enumerate(problems, 1)]
     else:
         lines += ["", "✅ 设置完整。有符合条件的新文章时就会推送给你。"]
-    await respond(update, "\n".join(lines))
+    actions = []
+    if paused:
+        actions.append([menu_key("恢复推送", "resume")])
+    if not subs:
+        actions.append([menu_key("选择 RSS 源", "feeds:0")])
+    elif keyword_feeds and not rule_active:
+        actions.append([menu_key("添加关键词", "input:keywords"), menu_key("管理关键词", "rules:0")])
+    if not target_total:
+        actions.append([menu_key("添加当前私聊", "target-private")])
+    await respond(update, "\n".join(lines), reply_markup=menu_markup(actions) if is_private(update) else None)
 
 
 async def feedstatus(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1687,7 +1747,13 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def plain_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await guard(update):
         return
-    await respond(update, "请发送以 / 开头的命令。不知道怎么用的话，发送 /help 查看说明。")
+    prompt = context.user_data.get("menu_prompt")
+    reply = update.effective_message.reply_to_message
+    if prompt and reply and reply.message_id == prompt[0]:
+        context.user_data.pop("menu_prompt")
+        await finish_menu_input(update, context, prompt[1])
+        return
+    await respond(update, "点「主菜单」管理推送，也可以发送 /help 查看命令。", reply_markup=menu_markup())
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1697,6 +1763,389 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
             await update.effective_message.reply_text("处理命令时出错了，请稍后再试。如果一直出现，请联系管理员查看日志。")
         except TelegramError:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Private chat settings menu
+# ---------------------------------------------------------------------------
+
+MENU_PAGE_SIZE = 7
+MENU_ITEMS = {
+    "rules": ("rules", "关键词", delkw),
+    "blocks": ("blocked_words", "屏蔽词", delblock),
+    "targets": ("targets", "推送目标", deltarget),
+}
+MENU_COMMANDS = {
+    "help": help_command, "status": status, "history": history,
+    "feedstatus": feedstatus, "renumber": renumber,
+}
+MENU_INPUTS = {
+    "keywords": (keywords, "rules:0", "添加普通关键词", "直接回复想看的词，多个词用逗号分隔，如 OpenAI、Claude。"),
+    "combo": (combo, "rules:0", "添加组合关键词", "直接回复至少两个词，用逗号分隔，如 OpenAI、发布。标题需同时包含这些词。"),
+    "block": (block, "blocks:0", "添加屏蔽词", "直接回复想屏蔽的词，多个词用逗号分隔，如 求购、已出。"),
+    "target": (addtarget, "targets:0", "添加群组或频道", "直接回复公开用户名（如 @channel）或 chat_id。"),
+    "addfeed": (addfeed, "admin", "添加 RSS 源", "直接回复完整的 RSS 或 Atom 地址。"),
+}
+
+
+def menu_key(label: str, destination: str) -> InlineKeyboardButton:
+    if len(label) > 42:
+        label = label[:41] + "…"
+    return InlineKeyboardButton(label, callback_data=f"menu:{destination}")
+
+
+def menu_markup(rows=(), back: str | None = "home") -> InlineKeyboardMarkup:
+    keyboard = list(rows)
+    if back is not None:
+        keyboard.append([menu_key("‹ 主菜单" if back == "home" else "‹ 返回", back)])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def menu_page(items, page: int, route: str):
+    last_page = max(0, (len(items) - 1) // MENU_PAGE_SIZE)
+    page = min(page, last_page)
+    start = page * MENU_PAGE_SIZE
+    navigation = []
+    if page:
+        navigation.append(menu_key("‹ 上一页", f"{route}:{page - 1}"))
+    if page < last_page:
+        navigation.append(menu_key("下一页 ›", f"{route}:{page + 1}"))
+    return items[start:start + MENU_PAGE_SIZE], [navigation] if navigation else []
+
+
+async def menu_home(update: Update, greeting: str = "") -> None:
+    user_id = update.effective_user.id
+    paused = store.execute("SELECT paused FROM users WHERE user_id=?", (user_id,)).fetchone()["paused"]
+    rows = [
+        [menu_key("订阅与版块", "feeds:0"), menu_key("关键词", "rules:0")],
+        [menu_key("屏蔽词", "blocks:0"), menu_key("推送目标", "targets:0")],
+        [menu_key("推送状态", "status"), menu_key("推送历史", "history")],
+        [menu_key("恢复推送", "resume") if paused else menu_key("暂停推送", "pause"), menu_key("使用说明", "help")],
+    ]
+    if is_admin(user_id):
+        rows.append([menu_key("管理 RSS 源", "admin")])
+    text = "<b>RSS 推送设置</b>\n" + ("⏸ 推送已暂停" if paused else "▶️ 推送已开启")
+    if greeting:
+        text += f"\n{greeting}\n\n点「订阅与版块」选择 RSS 源和推送方式。"
+    await respond(update, text, reply_markup=menu_markup(rows, back=None))
+
+
+async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    if not is_private(update):
+        await respond(update, "请在和机器人的私聊里打开 /menu。")
+        return
+    context.user_data.pop("menu_prompt", None)
+    context.user_data.pop("menu_sections", None)
+    await menu_home(update)
+
+
+async def menu_feeds(update: Update, page: int) -> None:
+    feeds = available_feeds(update.effective_user.id)
+    page_rows, navigation = menu_page(feeds, page, "feeds")
+    buttons = []
+    for feed in page_rows:
+        badge = "已订阅 · " if feed["subscribed"] else ""
+        if not feed["enabled"]:
+            badge += "已停用 · "
+        buttons.append([menu_key(badge + feed["title"], f"feed:{feed['id']}:open")])
+    text = "<b>订阅与版块</b>\n"
+    if feeds:
+        text += "点一个源查看设置。"
+    else:
+        text += "目前还没有 RSS 源。"
+        if is_admin(update.effective_user.id):
+            buttons.append([menu_key("添加 RSS 源", "input:addfeed")])
+        else:
+            text += "请联系管理员添加。"
+    await respond(update, text, reply_markup=menu_markup(buttons + navigation))
+
+
+async def menu_feed(update: Update, feed_id: int, action: str = "open", notice: str = "") -> None:
+    user_id = update.effective_user.id
+    feed = get_feed(feed_id)
+    back = "feeds:0"
+    if not feed:
+        await respond(update, "这个源已不存在。", reply_markup=menu_markup(back=back))
+        return
+    prefix = f"feed:{feed_id}"
+    subscribed = is_subscribed(user_id, feed_id)
+    if action in {"subscribe", "subscribe-all"} and feed["enabled"] and not subscribed:
+        add_subscription(user_id, feed_id, full_push=action == "subscribe-all")
+        subscribed = True
+        notice = "✅ 已订阅。"
+    elif action in {"full", "keywords"} and subscribed:
+        with store.connection:
+            write_push_mode(user_id, feed_id, action == "full")
+        notice = "✅ 已更新推送方式。"
+    elif action == "unsubscribe" and subscribed:
+        remove_subscription(user_id, feed_id)
+        subscribed = False
+        notice = "已取消订阅。"
+
+    title = f"<b>{e(feed['title'][:200])}</b>"
+    lines = [title]
+    if notice:
+        lines.append(notice)
+    if not feed["enabled"]:
+        lines.append("此源已被管理员停用。")
+    if action == "confirm" and subscribed:
+        lines.append("取消订阅会清除这个源的推送方式和版块设置。")
+        buttons = [[menu_key("确认退订", f"{prefix}:unsubscribe"), menu_key("取消", f"{prefix}:open")]]
+    elif subscribed:
+        mode = store.execute("SELECT active FROM full_pushes WHERE user_id=? AND feed_id=?", (user_id, feed_id)).fetchone()
+        full_push = bool(mode and mode["active"])
+        lines.append("当前：全量推送（不看关键词）" if full_push else "当前：关键词推送")
+        count = len(chosen_sections(user_id, feed_id))
+        lines.append(f"版块：只推送选中的 {count} 个" if count else "版块：全部")
+        if full_push:
+            buttons = [[menu_key("切换为关键词推送", f"{prefix}:keywords")]]
+        else:
+            buttons = [[menu_key("切换为全量推送", f"{prefix}:full")]]
+            if not active_rule_count(user_id):
+                lines.append("添加或启用关键词后，这个源才会按关键词推送。")
+                buttons.append([menu_key("添加关键词", "input:keywords"), menu_key("管理关键词", "rules:0")])
+        buttons.append([menu_key("选择版块", f"sections:{feed_id}:open:0"), menu_key("取消订阅", f"{prefix}:confirm")])
+    elif feed["enabled"]:
+        lines.extend(("选择订阅后的推送方式：", "关键词推送只看标题。全量推送仍会应用屏蔽词和版块筛选。"))
+        buttons = [[menu_key("关键词订阅", f"{prefix}:subscribe"), menu_key("全量订阅", f"{prefix}:subscribe-all")]]
+    else:
+        buttons = []
+    await respond(update, "\n".join(lines), reply_markup=menu_markup(buttons, back))
+
+
+@dataclass
+class SectionSelection:
+    feed_id: int
+    message_id: int
+    original: set[int]
+    selected: set[int]
+
+
+async def menu_sections(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, feed_id: int, action: str, page: int,
+    section_id: int | None = None,
+) -> None:
+    user_id = update.effective_user.id
+    back = f"feed:{feed_id}:open"
+    feed = get_feed(feed_id)
+    if not feed or not is_subscribed(user_id, feed_id):
+        await respond(update, "请先订阅这个源，再选择版块。", reply_markup=menu_markup(back=back))
+        return
+    available = available_sections(feed_id)
+    if not available:
+        await respond(update, "这个源暂时没有版块。RSS 检查发现分类后，会在这里显示。", reply_markup=menu_markup(back=back))
+        return
+    current = chosen_sections(user_id, feed_id)
+    message_id = update.effective_message.message_id
+    draft = context.user_data.get("menu_sections")
+    if action == "open":
+        draft = SectionSelection(feed_id, message_id, current, current.copy())
+        context.user_data["menu_sections"] = draft
+    elif not draft or (draft.feed_id, draft.message_id) != (feed_id, message_id) or draft.original != current:
+        await respond(
+            update, "版块选择已过期，请按当前设置重新选择。",
+            reply_markup=menu_markup([[menu_key("重新选择版块", f"sections:{feed_id}:open:0")]], back),
+        )
+        return
+
+    if action == "save":
+        save_sections(user_id, feed_id, draft.selected)
+        context.user_data.pop("menu_sections")
+        await menu_feed(update, feed_id, notice="✅ 已保存版块设置。")
+        return
+    if action == "clear":
+        draft.selected.clear()
+    elif action == "pick" and section_id in available:
+        draft.selected.add(section_id)
+    elif action == "drop":
+        draft.selected.discard(section_id)
+
+    route = f"sections:{feed_id}"
+    page = min(page, (len(available) - 1) // MENU_PAGE_SIZE)
+    items, navigation = menu_page(list(available.items()), page, f"{route}:page")
+    buttons = []
+    for section_id, name in items:
+        picked = section_id in draft.selected
+        label = ("✓ " if picked else "○ ") + display_section_name(name)
+        buttons.append([menu_key(label, f"{route}:{'drop' if picked else 'pick'}:{page}:{section_id}")])
+    buttons += navigation
+    buttons.append([menu_key("全部版块", f"{route}:clear:{page}"), menu_key("保存", f"{route}:save:{page}")])
+    selection = f"已选 {len(draft.selected)} 个版块" if draft.selected else "全部版块"
+    text = f"<b>{e(feed['title'][:200])} · 版块</b>\n{selection}\n点选后保存。没有勾选时推送全部版块。"
+    await respond(update, text, reply_markup=menu_markup(buttons, back))
+
+
+def menu_item_name(category: str, row) -> str:
+    if category == "rules":
+        return display_rule(row["kind"], row["value"])
+    if category == "targets":
+        return row["title"] or row["chat_id"]
+    return row["value"]
+
+
+def menu_item_key(category: str, row) -> str:
+    # A manual renumber can make an old ID point to a different rule.
+    value = row["chat_id"] if category == "targets" else row["value"]
+    kind = row["kind"] if category == "rules" else ""
+    return hashlib.blake2s(f"{row['created_at']}\0{kind}\0{value}".encode(), digest_size=5).hexdigest()
+
+
+async def menu_items(update: Update, category: str, page: int) -> None:
+    user_id = update.effective_user.id
+    table, label, _ = MENU_ITEMS[category]
+    rows = store.execute(f"SELECT * FROM {table} WHERE user_id=? ORDER BY id", (user_id,)).fetchall()
+    items, navigation = menu_page(rows, page, category)
+    text = f"<b>{label}</b>"
+    if not rows:
+        text += f"\n还没有{label}。"
+    if category == "rules":
+        actions = [[menu_key("添加普通关键词", "input:keywords"), menu_key("添加组合关键词", "input:combo")]]
+        text += "\n关键词匹配标题，对所有关键词推送的源生效。"
+    elif category == "blocks":
+        actions = [[menu_key("添加屏蔽词", "input:block")]]
+        text += "\n屏蔽词检查所有源的标题和摘要。"
+    else:
+        actions = [[menu_key("用用户名或 chat_id 添加", "input:target")]]
+        if not any(row["chat_id"] == str(update.effective_chat.id) for row in rows):
+            actions.insert(0, [menu_key("添加当前私聊", "target-private")])
+        text += (
+            f"\n已设置 {len(rows)}/{MAX_TARGETS} 个。"
+            "\n频道：把机器人设为频道管理员，转发一条频道消息到这里，再点「绑定这个频道」。"
+            "\n群组：把机器人拉进群，由群管理员在群里发送 /addtarget。"
+        )
+    buttons = []
+    for row in items:
+        name = menu_item_name(category, row)
+        if category == "rules":
+            state = "启用" if row["active"] else "已暂停"
+            kind = "组合" if row["kind"] == "combo" else "普通"
+            name = f"{state} · {kind} · {name}"
+        key = menu_item_key(category, row)
+        buttons.append([menu_key(name, f"{category}:{row['id']}:{key}:open")])
+    await respond(update, text, reply_markup=menu_markup(actions + buttons + navigation))
+
+
+async def menu_item(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, category: str, item_id: int, key: str, action: str,
+) -> None:
+    table, label, delete = MENU_ITEMS[category]
+    user_id = update.effective_user.id
+    row = store.execute(f"SELECT * FROM {table} WHERE id=? AND user_id=?", (item_id, user_id)).fetchone()
+    back = f"{category}:0"
+    if not row or menu_item_key(category, row) != key:
+        await respond(update, "这项设置已变化，请返回列表重新选择。", reply_markup=menu_markup(back=back))
+        return
+    if action == "delete":
+        await run_menu_command(delete, update, context, str(item_id))
+        return
+    if category == "rules" and action in {"on", "off"}:
+        await run_menu_command(kwon if action == "on" else kwoff, update, context, str(item_id))
+        return
+
+    title = f"<b>{label}</b>\n{e(menu_item_name(category, row)[:500])}"
+    route = f"{category}:{item_id}:{key}"
+    if action == "confirm":
+        buttons = [[menu_key("确认删除", f"{route}:delete"), menu_key("取消", f"{route}:open")]]
+        title += "\n\n删除后将停止向此处推送。" if category == "targets" else f"\n\n要删除这条{label}吗？"
+    else:
+        actions = [menu_key("删除", f"{route}:confirm")]
+        if category == "rules":
+            active = row["active"]
+            title += "\n" + ("普通关键词" if row["kind"] == "word" else "组合关键词") + (" · 启用中" if active else " · 已暂停")
+            actions.insert(0, menu_key("暂停" if active else "启用", f"{route}:{'off' if active else 'on'}"))
+        buttons = [actions]
+    await respond(update, title, reply_markup=menu_markup(buttons, back))
+
+
+async def run_menu_command(handler, update: Update, context: ContextTypes.DEFAULT_TYPE, *args: str) -> None:
+    context.args = list(args)
+    await handler(update, context)
+
+
+async def menu_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE, kind: str) -> None:
+    if kind == "addfeed" and not is_admin(update.effective_user.id):
+        return
+    _, _, title, instructions = MENU_INPUTS[kind]
+    prompt = await update.effective_message.reply_text(
+        f"{title}\n{instructions}\n发送 /menu 可以取消。",
+        reply_markup=ForceReply(input_field_placeholder=title),
+    )
+    context.user_data["menu_prompt"] = (prompt.message_id, kind)
+
+
+async def finish_menu_input(update: Update, context: ContextTypes.DEFAULT_TYPE, kind: str) -> None:
+    command, back, _, _ = MENU_INPUTS[kind]
+    context.args = [update.effective_message.text.strip()]
+    await command(update, context, reply_markup=menu_markup(back=back))
+
+
+class InvalidMenuNumber(ValueError):
+    pass
+
+
+def menu_number(value: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,19}", value):
+        raise InvalidMenuNumber
+    number = int(value)
+    if number > 2**63 - 1:
+        raise InvalidMenuNumber
+    return number
+
+
+async def menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    if not is_private(update) or not update.effective_message or not await guard(update):
+        return
+    parts = query.data.split(":")[1:]
+    try:
+        # Telegram callback payloads are strings, including IDs and page numbers.
+        match parts:
+            case ["home"]:
+                context.user_data.pop("menu_prompt", None)
+                context.user_data.pop("menu_sections", None)
+                await menu_home(update)
+            case ["feeds", page]:
+                await menu_feeds(update, menu_number(page))
+            case ["feed", feed_id, action] if action in {
+                "open", "subscribe", "subscribe-all", "keywords", "full", "confirm", "unsubscribe",
+            }:
+                draft = context.user_data.get("menu_sections")
+                if draft and draft.message_id == update.effective_message.message_id:
+                    context.user_data.pop("menu_sections")
+                await menu_feed(update, menu_number(feed_id), action)
+            case ["sections", feed_id, action, page] if action in {"open", "page", "clear", "save"}:
+                await menu_sections(update, context, menu_number(feed_id), action, menu_number(page))
+            case ["sections", feed_id, action, page, section_id] if action in {"pick", "drop"}:
+                await menu_sections(update, context, menu_number(feed_id), action, menu_number(page), menu_number(section_id))
+            case [category, page] if category in MENU_ITEMS:
+                await menu_items(update, category, menu_number(page))
+            case [category, item_id, key, action] if category in MENU_ITEMS and action in {"open", "on", "off", "confirm", "delete"}:
+                await menu_item(update, context, category, menu_number(item_id), key, action)
+            case ["input", kind] if kind in MENU_INPUTS:
+                await menu_prompt(update, context, kind)
+            case ["target-private"]:
+                _, message = add_target(update.effective_user.id, update.effective_chat.id, update.effective_user.full_name)
+                await respond(update, message, reply_markup=menu_markup(back="targets:0"))
+            case ["bind", chat_id] if re.fullmatch(r"-[0-9]{1,19}", chat_id):
+                context.args = [chat_id]
+                await addtarget(update, context, reply_markup=menu_markup(back="targets:0"))
+            case ["pause" | "resume" as action]:
+                set_push_paused(update.effective_user.id, action == "pause")
+                await menu_home(update)
+            case ["admin"] if is_admin(update.effective_user.id):
+                await respond(update, "<b>管理 RSS 源</b>", reply_markup=menu_markup([
+                    [menu_key("添加 RSS 源", "input:addfeed"), menu_key("RSS 源状态", "feedstatus")],
+                    [menu_key("整理关键词和屏蔽词编号", "renumber")],
+                ]))
+            case [action] if action in MENU_COMMANDS:
+                await run_menu_command(MENU_COMMANDS[action], update, context)
+            case _:
+                await respond(update, "这个按钮已失效，请打开主菜单。")
+    except InvalidMenuNumber:
+        await respond(update, "这个按钮已失效，请打开主菜单。")
 
 
 # ---------------------------------------------------------------------------
@@ -2022,7 +2471,7 @@ async def post_shutdown(app: Application) -> None:
 
 
 COMMAND_HANDLERS = {
-    "start": start, "help": help_command, "whoami": whoami, "feeds": feeds,
+    "start": start, "menu": menu_command, "help": help_command, "whoami": whoami, "feeds": feeds,
     "addfeed": addfeed, "delfeed": delfeed, "subscribe": subscribe, "unsubscribe": unsubscribe,
     "mysources": my_sources, "all": all_posts, "keywords": keywords, "combo": combo,
     "kwon": kwon, "kwoff": kwoff, "on": kwon, "off": kwoff,
@@ -2039,6 +2488,7 @@ def build_application() -> Application:
         app.add_handler(CommandHandler(name, handler))
     app.add_handler(CallbackQueryHandler(help_button, pattern=r"^help:"))
     app.add_handler(CallbackQueryHandler(renumber_button, pattern=r"^renumber:"))
+    app.add_handler(CallbackQueryHandler(menu_button, pattern=r"^menu:"))
     private = filters.ChatType.PRIVATE
     app.add_handler(MessageHandler(private & filters.FORWARDED, forwarded_message))
     app.add_handler(MessageHandler(private & filters.COMMAND, unknown_command))

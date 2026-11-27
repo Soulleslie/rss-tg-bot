@@ -32,7 +32,7 @@ os.environ.update(
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import app  # noqa: E402
-from telegram import MessageOriginChannel  # noqa: E402
+from telegram import ForceReply, MessageOriginChannel  # noqa: E402
 from telegram.error import Forbidden, RetryAfter  # noqa: E402
 
 
@@ -72,9 +72,11 @@ def assert_no_clickable_command_with_args(text: str) -> None:
 
 
 class FakeMessage:
-    def __init__(self, text="", forward_origin=None):
+    def __init__(self, text="", forward_origin=None, reply_to_message=None):
         self.text = text
         self.forward_origin = forward_origin
+        self.reply_to_message = reply_to_message
+        self.message_id = 100
         self.replies: list[str] = []
         self.markups: list = []
 
@@ -84,6 +86,7 @@ class FakeMessage:
             assert_no_clickable_command_with_args(text)
         self.replies.append(text)
         self.markups.append(kwargs.get("reply_markup"))
+        return SimpleNamespace(message_id=self.message_id + len(self.replies))
 
 
 class FakeBot:
@@ -498,12 +501,13 @@ class CommandTests(unittest.TestCase):
         self.feed_id = add_feed("NodeSeek")
 
     def test_start_in_private_and_group(self):
-        reply = call(app.start)
+        message = FakeMessage()
+        reply = call(app.start, message=message)
         self.assertIn("已把当前私聊设为推送目标", reply)
-        # /start and /help must describe the same steps and warnings.
-        for phrase in ("全部推送（不看关键词）", "默认是“关键词推送”"):
-            self.assertIn(phrase, reply)
-            self.assertIn(phrase, app.HELP_HOME)
+        self.assertIn("订阅与版块", reply)
+        self.assertEqual(message.markups[-1].inline_keyboard[0][0].text, "订阅与版块")
+        self.assertIn("/start", app.HELP_HOME)
+        self.assertIn("默认是“关键词推送”", app.HELP_HOME)
         self.assertIn("当前私聊已经是推送目标", call(app.start))
         self.assertIn("请在和机器人的私聊里", call(app.start, chat_type="supergroup", chat_id=-100))
 
@@ -752,6 +756,148 @@ class CommandTests(unittest.TestCase):
         call(app.history, args=["50"], message=message)
         self.assertGreater(len(message.replies), 1)
         self.assertTrue(all(len(r) <= 4096 for r in message.replies))
+
+
+class MenuTests(unittest.TestCase):
+    def setUp(self):
+        reset_db()
+        self.feed_id = add_feed("NodeSeek", "https://rss.nodeseek.com/")
+        self.user = SimpleNamespace(id=10, full_name="User10")
+        self.chat = SimpleNamespace(id=10, type="private")
+        self.context = SimpleNamespace(bot=BOT, args=[], user_data={})
+        self.panel = FakeMessage()
+
+    def update(self, message, **kwargs):
+        return SimpleNamespace(effective_user=self.user, effective_chat=self.chat, effective_message=message, **kwargs)
+
+    def open_menu(self):
+        run(app.menu_command(self.update(self.panel), self.context))
+
+    def press(self, data):
+        async def answer():
+            pass
+
+        query = SimpleNamespace(data=data, answer=answer, edit_message_text=self.panel.reply_text)
+        run(app.menu_button(self.update(self.panel, callback_query=query), self.context))
+        return self.panel.replies[-1]
+
+    def button(self, label):
+        keyboard = next(markup.inline_keyboard for markup in reversed(self.panel.markups) if hasattr(markup, "inline_keyboard"))
+        return next(button.callback_data for row in keyboard for button in row if button.text == label)
+
+    def tap(self, label):
+        return self.press(self.button(label))
+
+    def prompt(self, label):
+        self.tap(label)
+        self.assertIsInstance(self.panel.markups[-1], ForceReply)
+        return SimpleNamespace(message_id=self.panel.message_id + len(self.panel.replies))
+
+    def reply(self, text, reply_to=None):
+        message = FakeMessage(text, reply_to_message=reply_to)
+        run(app.plain_text(self.update(message), self.context))
+        return message.replies[-1]
+
+    def test_subscribe_by_name_and_switch_mode(self):
+        run(app.start(self.update(self.panel), self.context))
+        self.tap("订阅与版块")
+        self.tap("NodeSeek")
+        self.assertIn("当前：全量推送", self.tap("全量订阅"))
+        self.assertIn("全量推送", call(app.my_sources))
+        poll(self.feed_id, [entry("baseline", "Baseline")])
+        poll(self.feed_id, [entry("a", "New post")])
+        self.assertIn("New post", BOT.sent[0][1])
+
+        self.assertIn("添加或启用关键词", self.tap("切换为关键词推送"))
+        poll(self.feed_id, [entry("b", "Unmatched")])
+        self.assertEqual(len(BOT.sent), 1)
+        self.tap("取消订阅")
+        self.assertTrue(app.is_subscribed(10, self.feed_id))
+        self.assertIn("已取消订阅", self.tap("确认退订"))
+        self.assertFalse(app.is_subscribed(10, self.feed_id))
+        self.assertIn("还没有订阅", call(app.my_sources))
+
+    def test_sections_keep_choices_across_pages_and_check_current_settings(self):
+        call(app.subscribe, args=[str(self.feed_id)])
+        for index in range(8):
+            app.store.execute("INSERT INTO sections(feed_id, name) VALUES(?, ?)", (self.feed_id, f"版块{index + 1}"))
+        app.store.commit()
+        self.open_menu()
+        self.tap("订阅与版块")
+        self.tap("已订阅 · NodeSeek")
+        self.tap("选择版块")
+        self.tap("○ 版块1")
+        self.tap("下一页 ›")
+        self.tap("○ 版块8")
+        self.assertEqual(app.chosen_sections(10, self.feed_id), set())
+        self.assertIn("已保存版块", self.tap("保存"))
+        self.assertEqual(app.chosen_sections(10, self.feed_id), {1, 8})
+
+        self.tap("选择版块")
+        self.tap("全部版块")
+        call(app.sections, args=[str(self.feed_id), "2"])
+        self.assertIn("已过期", self.tap("保存"))
+        self.assertEqual(app.chosen_sections(10, self.feed_id), {2})
+        self.tap("重新选择版块")
+        self.tap("全部版块")
+        self.tap("保存")
+        self.assertEqual(app.chosen_sections(10, self.feed_id), set())
+
+    def test_prompt_only_accepts_reply_to_the_current_question(self):
+        self.open_menu()
+        self.tap("关键词")
+        old_prompt = self.prompt("添加普通关键词")
+        prompt = self.prompt("添加组合关键词")
+        self.reply("普通聊天")
+        self.reply("过时的回复", old_prompt)
+        self.assertEqual(app.active_rule_count(10), 0)
+        self.assertIn("OpenAI + 发布", self.reply("OpenAI、发布", prompt))
+        self.reply("重复回复", prompt)
+        self.assertEqual(app.active_rule_count(10), 1)
+
+        self.open_menu()
+        self.tap("屏蔽词")
+        prompt = self.prompt("添加屏蔽词")
+        self.assertIn("已添加屏蔽词", self.reply("求购，已出", prompt))
+        self.assertTrue(app.is_blocked(10, "求购 OpenAI"))
+        self.assertFalse(app.is_blocked(11, "求购 OpenAI"))
+
+    def test_rule_button_cannot_delete_a_different_rule_after_renumber(self):
+        call(app.keywords, args=["Alpha,Beta,Gamma"])
+        self.open_menu()
+        self.tap("关键词")
+        self.tap("启用 · 普通 · Beta")
+        self.assertIn("已暂停", self.tap("暂停"))
+        self.tap("‹ 返回")
+        self.tap("已暂停 · 普通 · Beta")
+        self.tap("删除")
+        deletion = self.button("确认删除")
+
+        call(app.delkw, args=["1"])
+        app.renumber_all()
+        self.assertIn("已变化", self.press(deletion))
+        self.assertIn("2. 普通：Gamma  ✅ 启用中", call(app.keywords))
+        self.tap("‹ 返回")
+        self.tap("已暂停 · 普通 · Beta")
+        self.assertIn("已启用", self.tap("启用"))
+
+    def test_forwarded_channel_binding_checks_admin_and_bot_permissions(self):
+        origin = MessageOriginChannel(
+            date=__import__("datetime").datetime.now(),
+            chat=__import__("telegram").Chat(id=-1009, type="channel", title="News"),
+            message_id=1,
+        )
+        self.panel.forward_origin = origin
+        run(app.forwarded_message(self.update(self.panel), self.context))
+        bind = self.button("绑定这个频道")
+        BOT.chats["-1009"] = origin.chat
+        self.assertIn("无法确认你是", self.press(bind))
+        BOT.members[("-1009", 10)] = SimpleNamespace(status="administrator")
+        BOT.members[("-1009", BOT.id)] = SimpleNamespace(status="administrator", can_post_messages=False)
+        self.assertIn("没有发消息的权限", self.press(bind))
+        BOT.members[("-1009", BOT.id)].can_post_messages = True
+        self.assertIn("已添加推送目标", self.press(bind))
+        self.assertIn("News", call(app.targets))
 
 
 class RenumberTests(unittest.TestCase):
